@@ -23,10 +23,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.3", "hypothesis>=6", "ruff>=0.7", "mypy>=1.13", "pre-commit>=3.7"]
+dev = ["pytest>=8.3", "hypothesis>=6", "ruff>=0.7", "mypy>=1.13", "pre-commit>=3.7", "uv>=0.14"]
 # Offline only — statsmodels validates the runtime anomaly/forecast methods against heavier
 # reference models. Never imported by the app, so the deploy build stays light.
-# Install with: pip install -e '.[ml]'.
+# Install with: pip install -e '.[ml]' -c constraints.txt.
 ml = ["statsmodels>=0.14"]
 
 [build-system]

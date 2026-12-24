@@ -11,9 +11,17 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   lint-type-test:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash # adds pipefail, so piping a check into tee keeps its exit code
+    env:
+      LOGS: /tmp/ci-logs # each check's output, quoted in the PR comment if it fails
     steps:
       - uses: actions/checkout@v4
 
@@ -23,20 +31,81 @@ jobs:
           cache: pip
 
       - name: Install dependencies
-        # Constraints pin the ML stack to the versions the committed model pickle was built with.
+        id: install
+        # constraints.txt locks every package, pip and the build backend included (README, "Dependency
+        # versions"), so a new upstream release can't fail CI on untouched code.
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]" -c constraints.txt
+          mkdir -p "$LOGS"
+          {
+            python -m pip install --upgrade pip -c constraints.txt
+            pip install -e ".[dev]" -c constraints.txt --build-constraint constraints.txt
+          } 2>&1 | tee "$LOGS/install.txt"
 
+      # Every check runs even if an earlier one failed, so one comment covers everything to fix.
       - name: Ruff lint
-        run: ruff check .
+        id: lint
+        run: ruff check . 2>&1 | tee "$LOGS/lint.txt"
 
       - name: Ruff format check
-        run: ruff format --check .
+        id: format
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: ruff format --check . 2>&1 | tee "$LOGS/format.txt"
 
       - name: Type check
-        run: mypy app scripts
+        id: types
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: mypy app scripts 2>&1 | tee "$LOGS/types.txt"
 
       # Service integration tests skip without TEST_DATABASE_URL, so the suite runs database-free.
       - name: Tests
-        run: pytest -q
+        id: tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pytest -q 2>&1 | tee "$LOGS/tests.txt"
+
+      - name: Write the failure comment
+        if: ${{ failure() && github.event_name == 'pull_request' }}
+        env:
+          STEPS: ${{ toJSON(steps) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/scripts/ci_failure_comment.py "$LOGS" > /tmp/comment.md
+
+      - name: Hand the comment to the job that posts it
+        if: ${{ failure() && github.event_name == 'pull_request' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-failure-comment
+          path: /tmp/comment.md
+          retention-days: 1
+
+  # Says on the PR what failed, so there's no need to open the run. Each run removes the previous
+  # comment, so a fixed failure doesn't linger and a new one still notifies. A separate job because
+  # it needs a write token, which the job running PR code and third-party packages shouldn't hold.
+  # Fork PRs are skipped: GitHub gives them a read-only token.
+  comment-on-failure:
+    needs: lint-type-test
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Remove the previous failure comment
+        run: |
+          gh api --paginate "repos/$GH_REPO/issues/$PR/comments" --jq \
+            '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- ci-failure -->"))) | .id' |
+            while read -r id; do gh api -X DELETE "repos/$GH_REPO/issues/comments/$id"; done
+
+      - name: Fetch the new comment
+        if: ${{ needs.lint-type-test.result == 'failure' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-failure-comment
+
+      - name: Post it
+        if: ${{ needs.lint-type-test.result == 'failure' }}
+        run: gh pr comment "$PR" --body-file comment.md

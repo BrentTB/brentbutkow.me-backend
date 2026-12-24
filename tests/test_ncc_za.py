@@ -1,5 +1,5 @@
 from app.modules.recalls import ncc_za
-from app.modules.recalls.entities import extract_entities
+from app.modules.recalls.entities import _GAZETTEER, extract_entities
 from app.modules.recalls.ncc_za import NccRecord, is_food_recall, normalize_ncc
 from app.modules.recalls.schemas import RecallCategory
 from app.modules.recalls.severity import score_severity
@@ -207,6 +207,68 @@ def test_normalize_finds_hazard_named_deep_in_body(monkeypatch):
     assert "cereulide" in row["reason_text"].lower()
     assert {"type": "contaminant", "value": "Cereulide"} in row["entities"]
     assert row["company_name"] == "Nutricia Southern Africa"
+
+
+# The real 2026-12-21 post, cut after the paragraph naming the hazard. Its opening names only
+# products and provinces.
+BRENELL = {
+    "id": 29918,
+    "slug": "product-safety-recall-brenell-quality-frozen-dessert-products",
+    "link": "https://thencc.org.za/product-safety-recall-brenell-quality-frozen-dessert-products/",
+    "date": "2026-12-21T17:32:45",
+    "title": {"rendered": "Product safety recall &#8211; Brenell quality frozen dessert products"},
+    "content": {
+        "rendered": (
+            '\n<p class="wp-block-paragraph">The National Consumer Commission (NCC) alerts '
+            "consumers to the recall of selected frozen dessert products manufactured by Brenell "
+            'Quality Desserts.</p>\n\n\n\n<p class="wp-block-paragraph">The recall affects Death '
+            "by Chocolate 24cm, Death by Chocolate 160cm and Bar-1 24cm frozen dessert products. "
+            "The affected products were in transit to Gauteng, Western Cape, Eastern Cape, Free "
+            'State and KwaZulu-Natal provinces.</p>\n\n\n\n<p class="wp-block-paragraph">Brenell '
+            "Quality Desserts informed the NCC that the recall follows laboratory testing "
+            "conducted on 7 December 2026, which returned a positive result for E. coli O157. The "
+            "affected products were found to be outside the required microbiological "
+            "specifications.</p>"
+        )
+    },
+    "categories": [119],
+    "tags": [172],
+}
+
+
+def test_a_pathogen_named_after_the_opening_sets_category_entities_and_severity():
+    row = normalize_ncc(NccRecord.model_validate(BRENELL))
+    assert "E. coli" not in row["reason_text"]
+    assert row["category"] == RecallCategory.pathogen.value
+    assert row["entities"] == [{"type": "pathogen", "value": "E. coli"}]
+    assert row["severity_label"] == "severe"
+
+
+def test_ingredient_words_after_the_opening_are_not_a_cause():
+    # From the real Heartland Foods notice: a nutrition-claims recall whose product list would
+    # otherwise make it a wheat allergen recall.
+    opening = "The affected products do not provide the nutritional benefits as claimed."
+    body = f"<p>{opening}</p><p>Wheaty Flakes (Heartlands); contains milk.</p>"
+    assert ncc_za.cause_text(opening, body) == opening
+
+
+def test_an_opening_that_names_the_cause_is_left_alone():
+    opening = "Recalled over undeclared milk."
+    assert ncc_za.cause_text(opening, f"<p>{opening}</p><p>Listeria was not found.</p>") == opening
+
+
+def test_every_named_cause_survives_being_appended():
+    # Every phrase the gazetteer knows for a cause must read back as that cause ("lead" alone would
+    # not: it needs "lead contamination").
+    for etype, value, phrases in _GAZETTEER:
+        if etype in ncc_za._CAUSE_TYPES:
+            for phrase in phrases:
+                cause = ncc_za.cause_text("Recalled.", f"<p>Recalled.</p><p>Found {phrase}.</p>")
+                assert {"type": etype.value, "value": value} in extract_entities(cause), phrase
+
+
+def test_cause_text_without_a_stored_article_is_the_reason():
+    assert ncc_za.cause_text("Recalled.", None) == "Recalled."
 
 
 def test_is_food_recall_keeps_human_food():

@@ -190,7 +190,7 @@ that surfaces the *other* bug sitting next to the one you suspected.
 - **Logging**: no secrets, tokens, full DB URLs, or PII in logs.
 - **Transport / DB**: DB connections keep TLS where the provider requires it (e.g. Neon `sslmode=require`).
 - **Dependencies**: new/bumped packages in `pyproject.toml` — flag known-vulnerable versions or
-  unmaintained/suspicious packages. The pinned sklearn stack (`constraints.txt`) must move together
+  unmaintained/suspicious packages. The pinned sklearn stack (`constraints.in`) must move together
   with a model retrain, never alone.
 
 ### b. Correctness — hunt the bug, don't audit the style

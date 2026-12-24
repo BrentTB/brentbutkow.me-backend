@@ -205,7 +205,7 @@ class RecallAnalyticsBuild(Base):
 
 # Operator-watch state, not recall data: every NRCS statement scripts/check_nrcs.py has already
 # seen (and, past a source's first run, emailed the operator about). The NRCS publishes SA recall
-# statements only on its non-indexable SharePoint site, so the watcher polls its API and notifies;
+# statements only on its own site, which no feed covers, so the watcher polls its API and notifies;
 # a human decides what joins the curated seed list (seed_za.py). Insert-only — the unique
 # constraint is the dedupe, in at table creation per CLAUDE.md.
 class NrcsWatchItem(Base):
@@ -215,7 +215,8 @@ class NrcsWatchItem(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    # Which NRCS container the item came from ("news" list / "media_release" library) — item ids
+    # Which NRCS container the item came from ("wp_posts" / "wp_media"; older
+    # rows say "news" / "media_release", from the site's SharePoint days) — item ids
     # are only unique within a container, hence the composite uniqueness with item_key.
     source: Mapped[str] = mapped_column(Text, nullable=False)
     item_key: Mapped[str] = mapped_column(Text, nullable=False)

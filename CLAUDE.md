@@ -11,6 +11,9 @@ notes live in README.md. This file is the rules past bugs taught — each cites 
 - Tests: `.venv/bin/pytest -q` (DB-free by default; Postgres integration only with `TEST_DATABASE_URL`)
 - Migrations: `.venv/bin/alembic revision --autogenerate -m "..."` / `.venv/bin/alembic upgrade head`
 
+- Dependencies: constraints.txt locks every package and is generated, so never edit it by hand. After
+  changing pyproject.toml or constraints.in, regenerate it (README.md, "Dependency versions").
+
 Work is done only when all four pass — CI runs exactly these. mypy is the one most often skipped;
 run it even for "trivial" changes (missed twice, surfacing only at commit time).
 
@@ -33,7 +36,8 @@ run it even for "trivial" changes (missed twice, surfacing only at commit time).
 5. scripts/ingest_all.py, a new scripts/ingest_<src>.py, and a step in .github/workflows/ingest.yml
    (source steps are `continue-on-error` — flaky upstreams like NCC must not block other sources or
    the digest; missed recalls land next run via the created_at cursor. Dispatch stays the last step
-   and stays fail-hard: it's the job's canary for systemic outages)
+   and stays fail-hard: it's the job's canary for systemic outages. The separate source-health job
+   fails when one source stays down for days: scripts/check_ingest_health.py)
 6. Human-readable strings listing countries/agencies — grep the *values* (`"us, uk"`, `"FDA"`),
    they hide in Query descriptions and docstrings outside any diff hunk (#27)
 7. The dispatch backfill guard is per-country: seeding a new country's history must not suppress
@@ -52,7 +56,7 @@ the "source changed" signal build_stats/build_analytics read for staleness, so a
 bumps it makes every rebuild re-run forever. novelty rides in build_analytics' topic_id UPDATE;
 predicted_class in build_predictions'. class_predictor.joblib loads ONLY in build_predictions —
 never import class_predictor, or anything else that drags in sklearn/scipy, from the request path
-(constraints.txt pins the sklearn stack the pickle was built with; re-pin + retrain together).
+(constraints.in pins the sklearn stack the pickle was built with; re-pin + retrain together).
 classifier.joblib is no longer loaded anywhere: category comes from `categorize.label_category`,
 pure Python — see the memory budget below.
 

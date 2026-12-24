@@ -69,6 +69,9 @@ _COUNTRY_SOURCES = {
     "eu": ("rasff_eu",),
 }
 
+# Longest window a windowed source reaches back to recover from an outage (see _catch_up_days).
+_MAX_CATCH_UP_DAYS = 120
+
 # Anomaly scan: how many top entities to monitor, how many flags to surface, and the recency window
 # we surface them from — current trends matter more than a big spike from a decade ago.
 _ANOMALY_TOP_ENTITIES = 20
@@ -428,12 +431,16 @@ def get_facets(
     # spread below scopes search identically to the list the facets sit next to.
     base["search_substring"] = _needs_substring_search(session, base)
 
+    def conditions_except(own: str) -> list[Any]:
+        # Every filter except this facet's own — that's what keeps each option's count honest.
+        others: dict[str, Any] = {**base, own: None}
+        return _recall_conditions(**others)
+
     def counts(column: Any, own: str, *, not_null: bool = False) -> list[LabelCount]:
         stmt = select(column, func.count())
         if not_null:
             stmt = stmt.where(column.is_not(None))
-        # Apply every filter except this facet's own — that's what keeps each option's count honest.
-        for condition in _recall_conditions(**{**base, own: None}):
+        for condition in conditions_except(own):
             stmt = stmt.where(condition)
         rows = session.execute(stmt.group_by(column).order_by(func.count().desc(), column)).all()
         return [LabelCount(label=value, count=count) for value, count in rows]
@@ -447,7 +454,7 @@ def get_facets(
         .select_from(Recall, states_elem)
         .where(func.jsonb_typeof(Recall.states) == "array")
     )
-    for condition in _recall_conditions(**{**base, "state": None}):
+    for condition in conditions_except("state"):
         state_stmt = state_stmt.where(condition)
     state_rows = session.execute(
         state_stmt.group_by(states_elem.c.value).order_by(func.count().desc(), states_elem.c.value)
@@ -455,7 +462,7 @@ def get_facets(
 
     # Top firms under the other filters (capped); company is excluded from its own counts.
     company_stmt = select(Recall.company_name, func.count()).where(Recall.company_name.is_not(None))
-    for condition in _recall_conditions(**{**base, "company": None}):
+    for condition in conditions_except("company"):
         company_stmt = company_stmt.where(condition)
     company_rows = session.execute(
         company_stmt.group_by(Recall.company_name)
@@ -473,7 +480,7 @@ def get_facets(
         .select_from(Recall, entity_elem)
         .where(func.jsonb_typeof(Recall.entities) == "array")
     )
-    for condition in _recall_conditions(**{**base, "entity": None}):
+    for condition in conditions_except("entity"):
         entity_stmt = entity_stmt.where(condition)
     entity_rows = session.execute(
         entity_stmt.group_by(entity_type, entity_value).order_by(
@@ -486,7 +493,7 @@ def get_facets(
     # excluded, like every other facet.
     def id_counts(column: Any, own: str) -> dict[str, int]:
         stmt = select(column, func.count()).where(column.is_not(None))
-        for condition in _recall_conditions(**{**base, own: None}):
+        for condition in conditions_except(own):
             stmt = stmt.where(condition)
         return {str(key): count for key, count in session.execute(stmt.group_by(column)).all()}
 
@@ -496,9 +503,7 @@ def get_facets(
         severity=counts(Recall.severity_label, "severity"),
         source=counts(Recall.source, "source"),
         state=[LabelCount(label=value, count=count) for value, count in state_rows],
-        affected_country=_affected_country_counts(
-            session, _recall_conditions(**{**base, "affected_country": None})
-        ),
+        affected_country=_affected_country_counts(session, conditions_except("affected_country")),
         # company_name is nullable; the query already drops NULLs, this just tells the type checker.
         company=[
             LabelCount(label=name, count=count) for name, count in company_rows if name is not None
@@ -816,10 +821,10 @@ def get_trend(
         ).all()
         buckets = [TrendBucket(month=m, group=key, count=count) for m, key, count in rows]
     else:
-        rows = session.execute(
+        totals = session.execute(
             select(month.label("month"), func.count()).where(*where).group_by(month).order_by(month)
         ).all()
-        buckets = [TrendBucket(month=m, group="total", count=count) for m, count in rows]
+        buckets = [TrendBucket(month=m, group="total", count=count) for m, count in totals]
 
     return TrendResult(group=TrendGroup(group), buckets=buckets)
 
@@ -1043,6 +1048,20 @@ def run_cfia_ingest(session: Session) -> IngestResult:
     return _run_ingest_job(session, source="cfia_food", fetch=fetch_cfia, normalize=normalize_cfia)
 
 
+def _catch_up_days(session: Session, source: str, days: int) -> int:
+    # A rolling window loses whatever ages out of it while the feed is down (RASFF was dark for
+    # eight weeks against a 14-day window). Reach back `days` before the last good run instead,
+    # capped so one recovery run stays small enough for the API host.
+    last_ok = session.scalar(
+        select(func.max(IngestRun.finished_at)).where(
+            IngestRun.source == source, IngestRun.status == "ok"
+        )
+    )
+    if last_ok is None:
+        return days
+    return min(max(days, (datetime.now(UTC) - last_ok).days + days), _MAX_CATCH_UP_DAYS)
+
+
 def run_rasff_ingest(session: Session, days: int | None = 14, enrich: bool = True) -> IngestResult:
     # EU — RASFF food/feed alerts from the official DG SANTE data-lake API, over a rolling `days`
     # window (None = the full 2020+ history, for the one-off seed), with a best-effort
@@ -1051,6 +1070,8 @@ def run_rasff_ingest(session: Session, days: int | None = 14, enrich: bool = Tru
     # previously-found national URL fresh and self-heals after a transient SPA outage. The history
     # seed passes enrich=False (scripts/backfill_rasff_enrichment.py does that pass separately, so a
     # ~31k-row backfill isn't blocked on ~31k SPA calls in one shot).
+    if days is not None:
+        days = _catch_up_days(session, "rasff_eu", days)
     return _run_ingest_job(
         session,
         source="rasff_eu",

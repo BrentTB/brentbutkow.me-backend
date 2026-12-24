@@ -33,7 +33,7 @@ def status(session: Session) -> tuple[bool, str]:
 
 
 def _backfill(recall: Recall, cause_text: CauseText) -> None:
-    # The same text ingest extracted from (RASFF adds its hazard names), not reason_text alone.
+    # The same text ingest extracted from (see cause_text_resolver), not reason_text alone.
     recall.entities = extract_entities(
         cause_text(recall.source, recall.recall_number, recall.reason_text)
     )

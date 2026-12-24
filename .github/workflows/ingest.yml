@@ -29,13 +29,13 @@ jobs:
       # Each source step below is continue-on-error: upstream feeds go down routinely (the NCC site
       # especially), and one flaky source must not block the other sources' ingests or the digest.
       # Nothing is lost — dispatch newness keys off `created_at` (ingest time), so a source that
-      # fails today simply lands in the next successful run's digest. The step still shows its
-      # failure in the run log; only the dispatch step below fails the job, so a systemic outage
-      # (API down, bad token) still surfaces via GitHub Actions notifications.
+      # fails today simply lands in the next successful run's digest. In this job only the dispatch
+      # step fails the run (systemic outage: API down, bad token); a source that stays down for days
+      # is caught by the source-health job at the end of this file.
       - name: Trigger FDA ingest endpoint
         continue-on-error: true
         run: |
-          curl --fail-with-body --silent --show-error \
+          curl --fail-with-body --silent --show-error --max-time 300 \
             -X POST "${API_BASE_URL}/recalls/ingest/fda" \
             -H "Authorization: Bearer ${INGEST_BEARER_TOKEN}" \
             -H "Content-Type: application/json"
@@ -105,12 +105,12 @@ jobs:
             -H "X-Internal-Token: ${INTERNAL_DISPATCH_TOKEN}" \
             -H "Content-Type: application/json"
 
-  # South Africa's NRCS publishes recall statements only on its SharePoint site — no feed, and not
-  # Google-indexable, so no alert can see it. This polls the SharePoint API (News list + Media
-  # Release library) and emails the operator when a new statement appears. Notify-only: a human
-  # decides what joins the curated seed list (app/modules/recalls/seed_za.py). Independent of the
+  # South Africa's NRCS publishes recall statements only on its own site, which no feed covers. This
+  # polls the site's WordPress API (posts + media library) and emails the operator when a new
+  # statement appears. Notify-only: a human decides what joins the curated seed list (app/modules/recalls/seed_za.py). Independent of the
   # ingest job — it writes only nrcs_watch_items, so it can never affect digests. The NRCS site
-  # goes down for hours at a time; the script treats that as a skipped run, not a failure.
+  # goes down for hours at a time; the script treats that as a skipped run, not a failure. It does
+  # fail if the API is gone or its certificate won't verify, since neither heals on its own.
   nrcs-watch:
     runs-on: ubuntu-latest
     steps:
@@ -135,8 +135,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e "." -c constraints.txt
+          python -m pip install --upgrade pip -c constraints.txt
+          pip install -e "." -c constraints.txt --build-constraint constraints.txt
 
       - name: Check NRCS for new statements
         run: python -m scripts.check_nrcs
@@ -167,11 +167,11 @@ jobs:
           INGEST_BEARER_TOKEN: op://Developer/API-Backend/INGEST_BEARER_TOKEN
 
       - name: Install dependencies
-        # Base deps only (no dev/ml); constraints pin the ML stack to the versions the committed
-        # model pickle was built with, matching run-script.yml.
+        # Base deps only (no dev/ml). constraints.txt locks every package to the versions CI tested,
+        # including the ML stack the committed model pickle was built with.
         run: |
-          python -m pip install --upgrade pip
-          pip install -e "." -c constraints.txt
+          python -m pip install --upgrade pip -c constraints.txt
+          pip install -e "." -c constraints.txt --build-constraint constraints.txt
 
       - name: Rebuild analytics over the live DB
         run: python -m scripts.build_analytics
@@ -194,3 +194,36 @@ jobs:
         # (it reads only `recalls`), so it runs last and regardless of their outcome.
         if: ${{ always() }}
         run: python -m scripts.build_stats
+
+  # The ingest steps are continue-on-error, so one bad day for one source stays green. This is the
+  # other half: it fails once a source has gone days without a successful ingest (RASFF was down for
+  # eight weeks unnoticed). A separate job, so it can't block the ingests, the digest or the rebuilds.
+  source-health:
+    needs: ingest
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Load secrets from 1Password
+        uses: 1password/load-secrets-action@581a835fb51b8e7ec56b71cf2ffddd7e68bb25e0 # v2.0.0
+        with:
+          export-env: true
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          DATABASE_URL: op://Developer/Neon-Postgres/CONNECTION_STRING
+          # Required by app config at import even though this script doesn't use it.
+          INGEST_BEARER_TOKEN: op://Developer/API-Backend/INGEST_BEARER_TOKEN
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip -c constraints.txt
+          pip install -e "." -c constraints.txt --build-constraint constraints.txt
+
+      - name: Check every source has ingested recently
+        run: python -m scripts.check_ingest_health

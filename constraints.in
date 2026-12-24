@@ -1,0 +1,26 @@
+# Hand-written pins. constraints.txt is generated from this file plus pyproject.toml: edit here, then
+# regenerate it (command in README.md, "Dependency versions"). Pin here only what must not move in a
+# routine update, and say why; everything else is locked by constraints.txt alone.
+
+# Pinned ML stack that produced app/modules/recalls/model/classifier.joblib.
+# A scikit-learn pickle is version-sensitive: loading it under a different scikit-learn / numpy /
+# scipy can warn or fail. These hold the runtime stack in lockstep with the committed artifact —
+# re-pin (and retrain) together. The abstract lower bounds stay in pyproject.toml.
+scikit-learn==1.9.0
+joblib==1.5.3
+numpy==2.4.6
+scipy==1.17.1
+threadpoolctl==3.6.0
+
+# Embeddings for the analytics build (app/modules/recalls/embeddings.py). Not pickle-bound like
+# the stack above, but pinned so the daily CI build and local runs embed identically — a version
+# drift here would silently shift every neighbour score and theme boundary.
+model2vec==0.8.2
+# model2vec leaves this unbounded, and tokenizers 1.0 dropped the Tokenizer.get_vocab it calls — which
+# broke every analytics + predictions rebuild from 2026-12-16. Bump together with model2vec.
+tokenizers==0.23.3
+
+# Install tooling, unpinned here so a routine update moves it. Nothing in pyproject.toml's dependency
+# lists names these, so they are listed to get them (and hatchling's own dependencies) locked too.
+pip
+hatchling

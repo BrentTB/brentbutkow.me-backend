@@ -26,6 +26,7 @@ from app.modules.recalls.models import (
     RecallStatsCache,
     RecallTopic,
 )
+from app.modules.recalls.ncc_za import NccRecord
 from app.modules.recalls.openfda import OpenFdaRecord
 from app.modules.recalls.rasff_eu import RasffRecord
 from app.modules.recalls.schemas import (
@@ -939,6 +940,28 @@ def _seed_rasff(session, monkeypatch) -> None:
     service.run_rasff_ingest(session)
 
 
+@pytest.mark.parametrize(
+    ("days_since_ok", "expected"),
+    [(None, 14), (1, 15), (56, 70), (400, service._MAX_CATCH_UP_DAYS)],
+)
+def test_rasff_window_reaches_back_over_an_outage(session, monkeypatch, days_since_ok, expected):
+    # RASFF was down eight weeks; a fixed 14-day window would have lost everything in between.
+    now = datetime.now(UTC)
+    if days_since_ok is not None:
+        finished = now - timedelta(days=days_since_ok)
+        session.add(service.IngestRun(source="rasff_eu", status="ok", finished_at=finished))
+    # Failed runs during the outage must not count as coverage.
+    session.add(service.IngestRun(source="rasff_eu", status="error", finished_at=now))
+    session.commit()
+    windows = []
+    monkeypatch.setattr(
+        service, "fetch_rasff", lambda days=14, enrich=True: windows.append(days) or []
+    )
+    service.run_rasff_ingest(session)
+    service.run_rasff_ingest(session, days=None)  # the history seed stays unbounded
+    assert windows == [expected, None]
+
+
 def test_list_recalls_filters_by_affected_country(session, monkeypatch):
     _seed_multi_source(session, monkeypatch)
     _seed_rasff(session, monkeypatch)
@@ -1402,3 +1425,22 @@ def test_rederivation_scripts_keep_rasff_hazard_derived_category_and_entities(se
     assert backfill_entities.status(session)[0] is True
     backfill_entities.main()
     assert salmonella in stored().entities
+
+
+def test_rederivation_scripts_keep_an_ncc_cause_named_after_the_opening(session, monkeypatch):
+    from scripts import _common, backfill_entities, reclassify
+    from tests.test_ncc_za import BRENELL
+
+    monkeypatch.setattr(
+        _common, "SessionLocal", sessionmaker(bind=session.get_bind(), expire_on_commit=False)
+    )
+    monkeypatch.setattr(service, "fetch_ncc", lambda: [NccRecord.model_validate(BRENELL)])
+    service.run_ncc_ingest(session)
+    service.run_seed_ingest(session)  # includes an ncc-source row with no article in `raw`
+
+    for script in (reclassify, backfill_entities):
+        script.main()
+        session.expire_all()
+        row = session.scalars(select(Recall).where(Recall.recall_number == BRENELL["slug"])).one()
+        assert row.category == RecallCategory.pathogen.value
+        assert row.entities == [{"type": "pathogen", "value": "E. coli"}]

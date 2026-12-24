@@ -25,8 +25,9 @@ COPY scripts ./scripts
 COPY alembic.ini ./
 COPY alembic ./alembic
 COPY .env.render.tpl ./
-# Constraints pin the ML stack to the versions the committed model pickle was built with.
-RUN pip install --upgrade pip && pip install . -c constraints.txt
+# constraints.txt locks every package, pip and the build backend included, to the versions CI tested.
+RUN pip install --upgrade pip -c constraints.txt \
+ && pip install . -c constraints.txt --build-constraint constraints.txt
 
 # op run injects the resolved secrets into the env, then the inner shell applies migrations and
 # serves. ${PORT} comes from Render's injected env (op run passes the existing env through), not

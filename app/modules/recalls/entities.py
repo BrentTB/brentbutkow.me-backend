@@ -7,6 +7,7 @@ entry maps a canonical display value to the synonyms that should resolve to it.
 """
 
 import re
+from collections.abc import Collection
 from typing import TypedDict
 
 from app.modules.recalls.schemas import EntityType
@@ -336,3 +337,13 @@ def extract_entities(reason_text: str) -> list[Entity]:
         for etype, value, pattern in _COMPILED
         if pattern.search(reason_text)
     ]
+
+
+def matched_phrases(text: str, types: Collection[EntityType]) -> list[str]:
+    """The words in `text` that name an entity of these types, as written.
+
+    Not the canonical names: some don't match on their own ("lead" needs "lead contamination"), so
+    only the original phrase reads back as the same entity.
+    """
+    matches = (pattern.search(text) for etype, _value, pattern in _COMPILED if etype in types)
+    return [match.group() for match in matches if match]
