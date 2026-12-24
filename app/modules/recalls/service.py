@@ -431,12 +431,16 @@ def get_facets(
     # spread below scopes search identically to the list the facets sit next to.
     base["search_substring"] = _needs_substring_search(session, base)
 
+    def conditions_except(own: str) -> list[Any]:
+        # Every filter except this facet's own — that's what keeps each option's count honest.
+        others: dict[str, Any] = {**base, own: None}
+        return _recall_conditions(**others)
+
     def counts(column: Any, own: str, *, not_null: bool = False) -> list[LabelCount]:
         stmt = select(column, func.count())
         if not_null:
             stmt = stmt.where(column.is_not(None))
-        # Apply every filter except this facet's own — that's what keeps each option's count honest.
-        for condition in _recall_conditions(**{**base, own: None}):
+        for condition in conditions_except(own):
             stmt = stmt.where(condition)
         rows = session.execute(stmt.group_by(column).order_by(func.count().desc(), column)).all()
         return [LabelCount(label=value, count=count) for value, count in rows]
@@ -450,7 +454,7 @@ def get_facets(
         .select_from(Recall, states_elem)
         .where(func.jsonb_typeof(Recall.states) == "array")
     )
-    for condition in _recall_conditions(**{**base, "state": None}):
+    for condition in conditions_except("state"):
         state_stmt = state_stmt.where(condition)
     state_rows = session.execute(
         state_stmt.group_by(states_elem.c.value).order_by(func.count().desc(), states_elem.c.value)
@@ -458,7 +462,7 @@ def get_facets(
 
     # Top firms under the other filters (capped); company is excluded from its own counts.
     company_stmt = select(Recall.company_name, func.count()).where(Recall.company_name.is_not(None))
-    for condition in _recall_conditions(**{**base, "company": None}):
+    for condition in conditions_except("company"):
         company_stmt = company_stmt.where(condition)
     company_rows = session.execute(
         company_stmt.group_by(Recall.company_name)
@@ -476,7 +480,7 @@ def get_facets(
         .select_from(Recall, entity_elem)
         .where(func.jsonb_typeof(Recall.entities) == "array")
     )
-    for condition in _recall_conditions(**{**base, "entity": None}):
+    for condition in conditions_except("entity"):
         entity_stmt = entity_stmt.where(condition)
     entity_rows = session.execute(
         entity_stmt.group_by(entity_type, entity_value).order_by(
@@ -489,7 +493,7 @@ def get_facets(
     # excluded, like every other facet.
     def id_counts(column: Any, own: str) -> dict[str, int]:
         stmt = select(column, func.count()).where(column.is_not(None))
-        for condition in _recall_conditions(**{**base, own: None}):
+        for condition in conditions_except(own):
             stmt = stmt.where(condition)
         return {str(key): count for key, count in session.execute(stmt.group_by(column)).all()}
 
@@ -499,9 +503,7 @@ def get_facets(
         severity=counts(Recall.severity_label, "severity"),
         source=counts(Recall.source, "source"),
         state=[LabelCount(label=value, count=count) for value, count in state_rows],
-        affected_country=_affected_country_counts(
-            session, _recall_conditions(**{**base, "affected_country": None})
-        ),
+        affected_country=_affected_country_counts(session, conditions_except("affected_country")),
         # company_name is nullable; the query already drops NULLs, this just tells the type checker.
         company=[
             LabelCount(label=name, count=count) for name, count in company_rows if name is not None
@@ -819,10 +821,10 @@ def get_trend(
         ).all()
         buckets = [TrendBucket(month=m, group=key, count=count) for m, key, count in rows]
     else:
-        rows = session.execute(
+        totals = session.execute(
             select(month.label("month"), func.count()).where(*where).group_by(month).order_by(month)
         ).all()
-        buckets = [TrendBucket(month=m, group="total", count=count) for m, count in rows]
+        buckets = [TrendBucket(month=m, group="total", count=count) for m, count in totals]
 
     return TrendResult(group=TrendGroup(group), buckets=buckets)
 
