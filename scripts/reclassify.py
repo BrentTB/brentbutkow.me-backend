@@ -6,7 +6,7 @@ from scripts._common import CauseText, backfill_recalls, load_cause_text
 
 
 def _reclassify(recall: Recall, cause_text: CauseText) -> None:
-    # Classify the same text ingest did (RASFF adds its hazard names), not reason_text alone.
+    # Classify the same text ingest did (see cause_text_resolver), not reason_text alone.
     cause = cause_text(recall.source, recall.recall_number, recall.reason_text)
     category, confidence = classify(cause)
     entities = extract_entities(cause)

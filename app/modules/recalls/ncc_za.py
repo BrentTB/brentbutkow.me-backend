@@ -29,10 +29,11 @@ import re
 from curl_cffi import requests as curl_requests
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.modules.recalls.categorize import label_category
 from app.modules.recalls.classifier import classify
-from app.modules.recalls.entities import extract_entities
+from app.modules.recalls.entities import extract_entities, matched_phrases
 from app.modules.recalls.normalize import NormalizedRecall, parse_iso_date, strip_html
-from app.modules.recalls.schemas import RecallCountry, RecallSource
+from app.modules.recalls.schemas import EntityType, RecallCategory, RecallCountry, RecallSource
 from app.modules.recalls.severity import score_severity
 
 ENDPOINT = "https://thencc.org.za/wp-json/wp/v2/posts"
@@ -318,6 +319,25 @@ def _reason_text(record: NccRecord) -> str:
     return text[:_REASON_MAX]
 
 
+# Entity types that name a cause wherever they appear in a notice. Allergens are left out: a full
+# notice lists products and ingredients, so "Wheaty Flakes" would read as a wheat allergen recall.
+_CAUSE_TYPES = {EntityType.pathogen, EntityType.contaminant, EntityType.hazard}
+
+
+def cause_text(reason_text: str, body_html: str | None) -> str:
+    """The text category and entities derive from: the opening, plus any cause named only later on.
+
+    Some notices open with products and provinces and name the hazard paragraphs down. When the
+    opening gives no cause, append the pathogens, contaminants and physical hazards the rest names.
+    `body_html` is the raw feed value, so the re-derivation scripts can pass it straight from the
+    stored `raw` JSON and get exactly what ingest computed.
+    """
+    if label_category(reason_text) != RecallCategory.other:
+        return reason_text
+    named = matched_phrases(strip_html(body_html), _CAUSE_TYPES)
+    return ". ".join([reason_text, *named])
+
+
 def _company(body: str) -> str | None:
     for pattern in _COMPANY_PATTERNS:
         match = pattern.search(body)
@@ -329,8 +349,10 @@ def _company(body: str) -> str | None:
 def normalize_ncc(record: NccRecord) -> NormalizedRecall:
     product = _product_description(record)
     reason_text = _reason_text(record)
-    category, confidence = classify(reason_text)
-    entities = extract_entities(reason_text)
+    # Category and entities read the same text, so they can't disagree (see cause_text).
+    cause = cause_text(reason_text, record.content.rendered)
+    category, confidence = classify(cause)
+    entities = extract_entities(cause)
     report_date = parse_iso_date(record.date)
     # NCC issues no FDA-style class and no geography, so severity rests on the cause category, named
     # entities, the allergen tier, and any reported harm (classification=None → the category base).

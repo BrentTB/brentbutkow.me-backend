@@ -13,3 +13,6 @@ threadpoolctl==3.6.0
 # the stack above, but pinned so the daily CI build and local runs embed identically — a version
 # drift here would silently shift every neighbour score and theme boundary.
 model2vec==0.8.2
+# model2vec leaves this unbounded, and tokenizers 1.0 dropped the Tokenizer.get_vocab it calls — which
+# broke every analytics + predictions rebuild from 2026-12-16. Bump together with model2vec.
+tokenizers==0.23.3

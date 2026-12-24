@@ -69,6 +69,9 @@ _COUNTRY_SOURCES = {
     "eu": ("rasff_eu",),
 }
 
+# Longest window a windowed source reaches back to recover from an outage (see _catch_up_days).
+_MAX_CATCH_UP_DAYS = 120
+
 # Anomaly scan: how many top entities to monitor, how many flags to surface, and the recency window
 # we surface them from — current trends matter more than a big spike from a decade ago.
 _ANOMALY_TOP_ENTITIES = 20
@@ -1043,6 +1046,20 @@ def run_cfia_ingest(session: Session) -> IngestResult:
     return _run_ingest_job(session, source="cfia_food", fetch=fetch_cfia, normalize=normalize_cfia)
 
 
+def _catch_up_days(session: Session, source: str, days: int) -> int:
+    # A rolling window loses whatever ages out of it while the feed is down (RASFF was dark for
+    # eight weeks against a 14-day window). Reach back `days` before the last good run instead,
+    # capped so one recovery run stays small enough for the API host.
+    last_ok = session.scalar(
+        select(func.max(IngestRun.finished_at)).where(
+            IngestRun.source == source, IngestRun.status == "ok"
+        )
+    )
+    if last_ok is None:
+        return days
+    return min(max(days, (datetime.now(UTC) - last_ok).days + days), _MAX_CATCH_UP_DAYS)
+
+
 def run_rasff_ingest(session: Session, days: int | None = 14, enrich: bool = True) -> IngestResult:
     # EU — RASFF food/feed alerts from the official DG SANTE data-lake API, over a rolling `days`
     # window (None = the full 2020+ history, for the one-off seed), with a best-effort
@@ -1051,6 +1068,8 @@ def run_rasff_ingest(session: Session, days: int | None = 14, enrich: bool = Tru
     # previously-found national URL fresh and self-heals after a transient SPA outage. The history
     # seed passes enrich=False (scripts/backfill_rasff_enrichment.py does that pass separately, so a
     # ~31k-row backfill isn't blocked on ~31k SPA calls in one shot).
+    if days is not None:
+        days = _catch_up_days(session, "rasff_eu", days)
     return _run_ingest_job(
         session,
         source="rasff_eu",

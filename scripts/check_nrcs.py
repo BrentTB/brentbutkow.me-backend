@@ -1,25 +1,26 @@
 """NRCS statement watcher — email the operator when the NRCS publishes something new.
 
-South Africa's NRCS is the recall gap no feed or alert covers: its site is a SharePoint SPA whose
-page content Google never indexes (the May-2024 canned-molluscs recall left zero trace in the
-search index), and its statements reach neither the NCC feed nor any API we ingest. The curated SA
-list (app/modules/recalls/seed_za.py) is maintained by hand, so the missing piece is *hearing
-about* new NRCS statements. This script polls the same SharePoint REST endpoints the site's own
-pages call — the News list and the Media Release document library, where past recall statements
-live (the old /recalls page is gone; it 404s) — and emails the operator every item it hasn't seen
-before. Notify-only: it never writes to `recalls`; a human decides what joins the curated list.
+South Africa's NRCS is the recall gap no feed or alert covers: its statements reach neither the NCC
+feed nor any API we ingest. The curated SA list (app/modules/recalls/seed_za.py) is maintained by
+hand, so the missing piece is *hearing about* new NRCS statements. This script polls the site's
+WordPress REST API — posts, plus the media library, since statements are often published only as a
+PDF — and emails the operator what it hasn't seen before. The library is mostly tender paperwork, so
+a file is emailed only when its title looks recall-related; every post is. Notify-only: it never
+writes to `recalls`; a human decides what joins the curated list.
+
+(The site was SharePoint until a mid-2026 rebuild. Those endpoints now 404.)
 
 Mass-send safety (CLAUDE.md): the first sight of a source seeds its current backlog silently —
-"first run" is a normal production state and ~90 historical statements must never become ~90 email
-lines. Past first run, new items are recorded as seen only after the notification email is handed
-to Resend, so a disabled or failed send leaves them unseen to resurface next run rather than drop
+"first run" is a normal production state and the historical backlog must never become email lines.
+Past first run, new items are recorded as seen only after the notification email is handed to
+Resend, so a disabled or failed send leaves them unseen to resurface next run rather than drop
 silently.
 
-Observed site quirks this must survive: the API intermittently answers HTTP 200 with an empty body
-(retry), serves its ASP.NET "Runtime Error" HTML page during outages — sometimes as a 200 (retry,
-then give up) — and the whole site vanishes for hours at a time, so an unreachable source skips
-this run without failing the job (its items are still new tomorrow). A Resend failure, by
-contrast, propagates and fails the job: that's an actionable outage worth a GitHub notification.
+Failure handling: the site vanishes for hours at a time, so an *unreachable* source skips this run
+without failing the job (its items are still new tomorrow). A *broken* one — endpoint gone, or a
+certificate that won't verify — never heals by waiting, so it fails the job once everything
+reachable has been processed. Both once happened together and were reported as a skipped run for
+weeks. A Resend failure also propagates and fails the job.
 
 Run: `python -m scripts.check_nrcs` (daily via .github/workflows/ingest.yml; the first manual or
 scheduled run just seeds the backlog).
@@ -30,13 +31,16 @@ from __future__ import annotations
 import html
 import logging
 import re
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, TypedDict
-from urllib.parse import quote
 
+import certifi
 import resend
 from curl_cffi import requests as curl_requests
 from resend.exceptions import ResendError
@@ -46,6 +50,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db import SessionLocal
 from app.modules.recalls.models import NrcsWatchItem
+from app.modules.recalls.normalize import strip_html
 
 # Importing the email module also configures resend.api_key from settings (or logs that email is
 # disabled) — the same setup path the dispatcher relies on.
@@ -54,24 +59,27 @@ from app.subscriptions.email import RETRY_DELAYS, email_disabled, is_permanent_f
 logger = logging.getLogger(__name__)
 
 _BASE = "https://www.nrcs.org.za"
-# The same OData calls the site's own pages embed in inline scripts; odata=nometadata keeps the
-# payload plain JSON. $top is generous headroom — both containers hold well under 100 items.
-_NEWS_ENDPOINT = f"{_BASE}/_api/web/lists/GetByTitle('News')/items"
-_MEDIA_ENDPOINT = f"{_BASE}/_api/web/GetFolderByServerRelativeUrl('/Media%20Release')/files"
-_ACCEPT_JSON = "application/json; odata=nometadata"
+_POSTS_ENDPOINT = f"{_BASE}/wp-json/wp/v2/posts"
+_MEDIA_ENDPOINT = f"{_BASE}/wp-json/wp/v2/media"
+_PAGE = 100  # WordPress caps per_page at 100
+_MAX_PAGES = 20  # runaway guard; the media library is ~2 pages
 
-SOURCE_NEWS = "news"
-SOURCE_MEDIA = "media_release"
+# The server omits its intermediate certificate, so the chain can't be built from the standard roots
+# alone. This is that public intermediate (Sectigo DV R36, valid to 2036); it chains to a root
+# certifi already trusts, so verification stays fully on.
+_INTERMEDIATE_CA = Path(__file__).with_name("nrcs_intermediate_ca.pem")
+
+SOURCE_POSTS = "wp_posts"
+SOURCE_MEDIA = "wp_media"
 
 _FETCH_ATTEMPTS = 4
 _FETCH_RETRY_SLEEP_SECONDS = 5
 
 # Cap on the items *listed* in one email — everything is still recorded and counted in the subject.
-# Only reachable if the NRCS bulk re-imports a container (new ids); normal volume is ~1-2/month.
+# Only reachable if the NRCS bulk re-imports its content (new ids); normal volume is ~1-2/month.
 _EMAIL_MAX_ITEMS = 30
 
-# Highlight-only hint that a new statement is recall-shaped (the email sends either way — NRCS
-# volume is low enough to list every new statement, so a title this misses is still seen).
+# Recall-shaped titles: a highlight on posts (which are always emailed), the filter on media files.
 _RECALL_HINT = re.compile(
     r"recall|withdraw|unsafe|contaminat|listeri|salmonell|aflatoxin|botul|food safety",
     re.IGNORECASE,
@@ -87,7 +95,11 @@ class WatchItem(TypedDict):
 
 
 class WatchFetchError(RuntimeError):
-    """The NRCS API stayed unreachable/broken across every retry — skip this source this run."""
+    """The NRCS API stayed unreachable across every retry — skip this source this run."""
+
+
+class WatchBrokenError(WatchFetchError):
+    """The API answered in a way waiting won't fix (endpoint gone, bad certificate)."""
 
 
 # ---------------------------------------------------------------------------
@@ -95,24 +107,42 @@ class WatchFetchError(RuntimeError):
 # ---------------------------------------------------------------------------
 
 
-def _get_json(url: str, params: dict[str, str]) -> dict[str, Any]:
-    """GET a SharePoint OData endpoint, retrying the site's two observed failure shapes.
+@lru_cache(maxsize=1)
+def _ca_bundle() -> str:
+    """Path to a CA bundle of the standard roots plus the intermediate the NRCS server omits."""
+    with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as bundle:
+        bundle.write(Path(certifi.where()).read_text() + "\n" + _INTERMEDIATE_CA.read_text())
+    return bundle.name
 
-    Empty-200 bodies and the ASP.NET "Runtime Error" HTML page (which json() rejects) both retry;
-    so do transport errors and non-2xx. Only the failure *class* is logged — never str(exc), which
-    embeds the request URL (CLAUDE.md).
+
+def _is_broken(exc: Exception) -> bool:
+    if isinstance(exc, curl_requests.exceptions.CertificateVerifyError):
+        return True
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) in (404, 410)
+
+
+def _get_page(url: str, params: dict[str, str]) -> tuple[list[dict[str, Any]], int]:
+    """GET one page of a WordPress collection: (items, total pages), retrying transient failures.
+
+    Empty 200 bodies, HTML error pages (which json() rejects), transport errors and non-2xx all
+    retry. Only the failure *class* is reported — never str(exc), which embeds the request URL
+    (CLAUDE.md).
     """
     last_error = "no attempt made"
+    broken = False
     for attempt in range(_FETCH_ATTEMPTS):
         if attempt:
             time.sleep(_FETCH_RETRY_SLEEP_SECONDS)
+        broken = False
         try:
             response = curl_requests.get(
                 url,
                 params=params,
-                headers={"Accept": _ACCEPT_JSON},
+                headers={"Accept": "application/json"},
                 impersonate="chrome",
                 timeout=45,
+                verify=_ca_bundle(),  # type: ignore[arg-type]  # a CA path works; the stub says bool
             )
             response.raise_for_status()
             if not response.content:
@@ -121,63 +151,49 @@ def _get_json(url: str, params: dict[str, str]) -> dict[str, Any]:
             payload = response.json()
         except (curl_requests.exceptions.RequestException, ValueError) as exc:
             last_error = type(exc).__name__
+            broken = _is_broken(exc)
             continue
-        if not isinstance(payload, dict):
-            last_error = "non-object JSON payload"
+        if not isinstance(payload, list):
+            last_error = "non-list JSON payload"
             continue
-        return payload
-    raise WatchFetchError(f"gave up after {_FETCH_ATTEMPTS} attempts (last: {last_error})")
+        return payload, int(response.headers.get("X-WP-TotalPages") or 1)
+    error = WatchBrokenError if broken else WatchFetchError
+    raise error(f"gave up after {_FETCH_ATTEMPTS} attempts (last: {last_error})")
 
 
-def parse_news_items(items: list[dict[str, Any]]) -> list[WatchItem]:
+def _get_all(url: str, fields: str) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    page, total_pages = 1, 1
+    while page <= min(total_pages, _MAX_PAGES):
+        batch, total_pages = _get_page(
+            url, {"per_page": str(_PAGE), "page": str(page), "_fields": fields}
+        )
+        items.extend(batch)
+        page += 1
+    return items
+
+
+def parse_wp_items(source: str, items: list[dict[str, Any]]) -> list[WatchItem]:
     parsed: list[WatchItem] = []
     for item in items:
-        item_id = item.get("Id")
+        item_id = item.get("id")
         if item_id is None:
             continue
-        key = str(item_id)
         parsed.append(
             {
-                "source": SOURCE_NEWS,
-                "item_key": key,
-                "title": (item.get("Title") or "").strip() or "(untitled)",
-                "release_date": _parse_date(item.get("Created")),
-                # The site's own article page for a News item; the id is feed data, so quote it.
-                "url": f"{_BASE}/Pages/SingleNews.aspx?newsId={quote(key, safe='')}",
-            }
-        )
-    return parsed
-
-
-def parse_media_files(files: list[dict[str, Any]]) -> list[WatchItem]:
-    parsed: list[WatchItem] = []
-    for file in files:
-        fields = file.get("ListItemAllFields") or {}
-        relative_url = file.get("ServerRelativeUrl")
-        item_id = fields.get("Id")
-        # List-item id is the stable key; a file odd enough to lack one falls back to its path.
-        key = str(item_id) if item_id is not None else relative_url
-        if not key:
-            continue
-        url = None
-        if relative_url:
-            # Statement filenames contain spaces (and whatever else) — quote the path, keeping the
-            # segment separators (CLAUDE.md: feed values interpolated into URLs get quoted).
-            url = f"{_BASE}{quote(relative_url, safe='/')}"
-        parsed.append(
-            {
-                "source": SOURCE_MEDIA,
-                "item_key": key,
-                "title": (fields.get("Title") or file.get("Name") or "").strip() or "(untitled)",
-                "release_date": _parse_date(fields.get("ReleaseDate")),
-                "url": url,
+                "source": source,
+                "item_key": str(item_id),
+                "title": strip_html((item.get("title") or {}).get("rendered")) or "(untitled)",
+                "release_date": _parse_date(item.get("date")),
+                # A file links straight to the document; a post links to its page.
+                "url": item.get("source_url") or item.get("link"),
             }
         )
     return parsed
 
 
 def _parse_date(value: Any) -> date | None:
-    # SharePoint dates arrive as "2023-12-11T00:00:00" (sometimes with a trailing Z); only the
+    # WordPress dates arrive as "2026-12-10T09:30:35"; only the
     # date part matters here, and a malformed value must not sink the whole item.
     if not isinstance(value, str) or not value:
         return None
@@ -187,19 +203,17 @@ def _parse_date(value: Any) -> date | None:
         return None
 
 
-def fetch_news() -> list[WatchItem]:
-    payload = _get_json(_NEWS_ENDPOINT, params={"$select": "Id,Title,Created", "$top": "500"})
-    return parse_news_items(payload.get("value") or [])
+def fetch_posts() -> list[WatchItem]:
+    return parse_wp_items(SOURCE_POSTS, _get_all(_POSTS_ENDPOINT, "id,date,title,link"))
 
 
-def fetch_media_releases() -> list[WatchItem]:
-    payload = _get_json(_MEDIA_ENDPOINT, params={"$expand": "ListItemAllFields", "$top": "500"})
-    return parse_media_files(payload.get("value") or [])
+def fetch_media() -> list[WatchItem]:
+    return parse_wp_items(SOURCE_MEDIA, _get_all(_MEDIA_ENDPOINT, "id,date,title,source_url"))
 
 
 _FETCHERS: tuple[tuple[str, Callable[[], list[WatchItem]]], ...] = (
-    (SOURCE_NEWS, fetch_news),
-    (SOURCE_MEDIA, fetch_media_releases),
+    (SOURCE_POSTS, fetch_posts),
+    (SOURCE_MEDIA, fetch_media),
 )
 
 
@@ -214,7 +228,7 @@ def is_recall_related(title: str) -> bool:
 
 @dataclass
 class Plan:
-    seed: list[WatchItem]  # first sight of a source — record its backlog silently
+    seed: list[WatchItem]  # record silently: a source's first-run backlog, or an unrelated file
     notify: list[WatchItem]  # genuinely new past first run — email, then record
 
 
@@ -234,7 +248,8 @@ def plan_updates(existing: dict[str, set[str]], fetched: list[WatchItem]) -> Pla
         seen_this_run.add(pair)
         if item["item_key"] in existing.get(item["source"], set()):
             continue
-        if existing.get(item["source"]):
+        unrelated_file = item["source"] == SOURCE_MEDIA and not is_recall_related(item["title"])
+        if existing.get(item["source"]) and not unrelated_file:
             notify.append(item)
         else:
             seed.append(item)
@@ -347,7 +362,7 @@ def _watch_html(items: list[WatchItem]) -> str:
           <tr>
             <td style="background:#f9f9f9;padding:20px 32px;border-top:1px solid #e8e8e8;">
               <p style="margin:0;font-size:12px;color:#aaaaaa;line-height:1.5;">
-                Watching the NRCS News list and Media Release library via their SharePoint API.
+                Watching the NRCS site's posts and recall-related files via its WordPress API.
                 Notify-only &mdash; nothing is ingested automatically.
               </p>
             </td>
@@ -429,18 +444,26 @@ def process(
 def main() -> None:
     fetched: list[WatchItem] = []
     skipped: list[str] = []
+    broken: list[str] = []
     for source, fetcher in _FETCHERS:
         try:
             fetched.extend(fetcher())
+        except WatchBrokenError as exc:
+            broken.append(f"{source} ({exc})")
         except WatchFetchError as exc:
             # The NRCS site disappears for hours at a time — an unreachable source skips this run
             # rather than failing the job; its items are still new next run.
             skipped.append(source)
             logger.warning("NRCS %s unreachable, skipping this run: %s", source, exc)
-    if skipped and not fetched:
+    if fetched:
+        _process_and_report(fetched, skipped)
+    elif skipped:
         print(f"NRCS watch: site unreachable ({', '.join(skipped)} skipped); nothing checked.")
-        return
+    if broken:
+        raise SystemExit(f"NRCS watch is broken and needs a code fix: {'; '.join(broken)}")
 
+
+def _process_and_report(fetched: list[WatchItem], skipped: list[str]) -> None:
     session = SessionLocal()
     try:
         summary = process(session, fetched)

@@ -33,7 +33,8 @@ run it even for "trivial" changes (missed twice, surfacing only at commit time).
 5. scripts/ingest_all.py, a new scripts/ingest_<src>.py, and a step in .github/workflows/ingest.yml
    (source steps are `continue-on-error` — flaky upstreams like NCC must not block other sources or
    the digest; missed recalls land next run via the created_at cursor. Dispatch stays the last step
-   and stays fail-hard: it's the job's canary for systemic outages)
+   and stays fail-hard: it's the job's canary for systemic outages. The separate source-health job
+   fails when one source stays down for days: scripts/check_ingest_health.py)
 6. Human-readable strings listing countries/agencies — grep the *values* (`"us, uk"`, `"FDA"`),
    they hide in Query descriptions and docstrings outside any diff hunk (#27)
 7. The dispatch backfill guard is per-country: seeding a new country's history must not suppress

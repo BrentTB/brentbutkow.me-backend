@@ -117,6 +117,39 @@ def test_alert_maps_countries_to_iso_dropping_unknowns():
     assert row["state"] is None and row["states"] is None
 
 
+# Verbatim from the v1.2 API, which renamed HAZARD_CATEGORY_NAME to FINDING_NAME_CATEGORY.
+BORDER_V1_2 = {
+    "NOTIF_ID": 895681,
+    "NOTIFICATION_REFERENCE": "2026.11579",
+    "NOTIF_DATE": "2026-12-23T00:00:00",
+    "NOTIFICATION_STATUS_DESC": "ec_validated",
+    "PRODUCT_NAME": "Processed animal proteins (Ovis aries)",
+    "PRODUCT_CATEGORY_DESC": "feed materials",
+    "NOTIFICATION_TYPE_DESC": "feed",
+    "NOTIF_SUBJECT": "Salmonella in processed animal proteins (Ovis aries) from Australia",
+    "NOTIFYNG_COUNTRY_DESC": "Belgium",
+    "NOTIFICATION_CLASSIFICAT_DESC": "border rejection notification",
+    "NOTIFICATION_BASIS_DESC": "border control - consignment detained",
+    "RISK_DECISION_DESC": "not serious",
+    "FINDING_NAME_CATEGORY": "Salmonella   - {pathogenic micro-organisms}",
+    "ORIGIN_COUNTRY_DESC": "Australia",
+    "DISTRIBUTION_COUNTRY_DESC": None,
+    "DISTRIBUTION_STATUS_DESC": "product not (yet) placed on the market",
+    "NETWORK_DESC": "RASFF",
+}
+
+
+@pytest.mark.parametrize("raw", [BORDER, BORDER_V1_2])
+def test_hazards_are_read_from_either_api_version_and_stored_under_one_key(raw):
+    hazards = raw.get("HAZARD_CATEGORY_NAME") or raw["FINDING_NAME_CATEGORY"]
+    record = RasffRecord.model_validate(raw)
+    assert record.hazards == hazards
+    # The re-derivation scripts read this key straight out of the stored JSON (scripts/_common.py).
+    stored = normalize_rasff(record)["raw"]
+    assert stored["HAZARD_CATEGORY_NAME"] == hazards
+    assert "FINDING_NAME_CATEGORY" not in stored
+
+
 def test_border_rejection_is_not_a_recall():
     assert is_recall(RasffRecord.model_validate(ALERT)) is True
     assert is_recall(RasffRecord.model_validate(BORDER)) is False
@@ -344,6 +377,7 @@ def test_fetch_paginates_filters_and_enriches(monkeypatch):
     assert "NOTIF_DATE_FROM=" in first and first.endswith("T00:00:00Z")
     assert "%3A" not in first
     assert "NETWORK_DESC=RASFF" in first
+    assert "api-version=v1.2" in first  # v1.1 was retired: it answers every query with a 500
 
 
 def test_stats_payload_cached_before_by_affected_country_still_validates():

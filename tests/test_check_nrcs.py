@@ -1,16 +1,20 @@
 """scripts/check_nrcs.py — the NRCS statement watcher.
 
-Fixtures copy REAL SharePoint API records fetched live from www.nrcs.org.za on 2026-07-10
-(CLAUDE.md: fixtures from real feed records; an invented shape once hid a real field bug). News
-fixtures carry the fields our $select requests; media fixtures are the full file records.
+Fixtures copy REAL WordPress API records fetched live from www.nrcs.org.za on 2026-12-24 (CLAUDE.md:
+fixtures from real feed records), trimmed to the fields our `_fields` param requests. The rebuilt
+site hasn't published a recall yet, so the two *_RECALL_* records are real ones carrying the title
+of a real recall statement from the old site.
 
 The DB-touching paths run on in-memory SQLite — nrcs_watch_items is plain-typed (no JSONB), so
 only its table is created and the suite stays database-free by default.
 """
 
 from datetime import date
+from pathlib import Path
 
+import certifi
 import pytest
+from curl_cffi.requests import exceptions as curl_exceptions
 from resend.exceptions import ResendError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -20,77 +24,44 @@ from app.modules.recalls.models import NrcsWatchItem
 from scripts import check_nrcs
 from scripts.check_nrcs import (
     SOURCE_MEDIA,
-    SOURCE_NEWS,
+    SOURCE_POSTS,
+    WatchBrokenError,
     WatchFetchError,
     is_recall_related,
-    parse_media_files,
-    parse_news_items,
+    parse_wp_items,
     plan_updates,
     process,
 )
 
-# --- Real records: News list, $select=Id,Title,Created ---------------------------------------
-
-NEWS_RECALL_ITEM = {
-    "Id": 4,
-    "Title": "NRCS orders for National recall of  PILCHARDS tin fish",
-    "Created": "2020-08-13T20:28:00Z",
-}
 NEWS_ORDINARY_ITEM = {
-    "Id": 1,
-    "Title": "NRCS to host the 9th Annual Building Control Officers’ Convention in Plettenburg Bay",
-    "Created": "2020-08-13T20:28:00Z",
+    "id": 546,
+    "date": "2026-09-01T08:34:57",
+    "title": {"rendered": "MEDIA INTERVIEWS UPDATE"},
+    "link": "https://www.nrcs.org.za/media-interviews-update/",
 }
-
-# --- Real records: Media Release folder, $expand=ListItemAllFields ---------------------------
-
-MEDIA_RECALL_FILE = {
-    "CheckInComment": "",
-    "CheckOutType": 2,
-    "ContentTag": "{B9EF02B8-543F-4557-A799-D972769C27D1},4,2",
-    "CustomizedPageStatus": 0,
-    "ETag": '"{B9EF02B8-543F-4557-A799-D972769C27D1},4"',
-    "Exists": True,
-    "IrmEnabled": False,
-    "Length": "124488",
-    "Level": 1,
-    "LinkingUri": None,
-    "LinkingUrl": "",
-    "MajorVersion": 3,
-    "MinorVersion": 0,
-    "Name": "NRCS calls for a nationwide recall of ECONO CEMENT final statement 11 December 2023.pdf",  # noqa: E501
-    "ServerRelativeUrl": "/Media Release/NRCS calls for a nationwide recall of ECONO CEMENT final statement 11 December 2023.pdf",  # noqa: E501
-    "TimeCreated": "2023-12-21T11:02:57Z",
-    "TimeLastModified": "2023-12-21T11:03:52Z",
-    "Title": "NRCS calls for a nationwide recall of ECONO CEMENT final statement 11 December 2023",
-    "UIVersion": 1536,
-    "UIVersionLabel": "3.0",
-    "UniqueId": "b9ef02b8-543f-4557-a799-d972769c27d1",
-    "ListItemAllFields": {
-        "FileSystemObjectType": 0,
-        "Id": 29,
-        "Title": "NRCS calls for a nationwide recall of ECONO CEMENT final statement 11 December 2023",  # noqa: E501
-        "OData__dlc_DocId": "NRCS-1756278537-29",
-        "ReleaseDate": "2023-12-11T00:00:00",
-        "ID": 29,
-        "Created": "2023-12-21T13:02:57",
-        "Modified": "2023-12-21T13:03:52",
-    },
+NEWS_RECALL_ITEM = {
+    "id": 1109,
+    "date": "2026-09-24T09:28:30",
+    "title": {"rendered": "NRCS orders for National recall of  PILCHARDS tin fish"},
+    "link": "https://www.nrcs.org.za/events/",
 }
 MEDIA_ORDINARY_FILE = {
-    "Name": "MEDIA RELEASE - MOU CHINA ASMR VM_updated (1).docx",
-    "ServerRelativeUrl": "/Media Release/MEDIA RELEASE - MOU CHINA ASMR VM_updated (1).docx",
-    "ListItemAllFields": {
-        "Id": 52,
-        "Title": "MEDIA RELEASE - MOU CHINA ASMR VM_updated (1)",
-        "ReleaseDate": "2026-06-26T00:00:00",
-    },
+    "id": 2049,
+    "date": "2026-12-23T13:02:17",
+    "title": {"rendered": "Tender Submission &#8211; Network and Wifi"},
+    "source_url": "https://www.nrcs.org.za/wp-content/uploads/2026/12/Tender-Submission-Network-and-Wifi.pdf",  # noqa: E501
+}
+MEDIA_RECALL_FILE = {
+    "id": 2018,
+    "date": "2026-11-30T13:05:41",
+    "title": {"rendered": "NRCS calls for a nationwide recall of ECONO CEMENT final statement"},
+    "source_url": "https://www.nrcs.org.za/wp-content/uploads/2026/11/VC-9093.pdf",
 }
 
 
 def _items(*records):
-    return parse_news_items([r for r in records if "ListItemAllFields" not in r]) + (
-        parse_media_files([r for r in records if "ListItemAllFields" in r])
+    return parse_wp_items(SOURCE_POSTS, [r for r in records if "link" in r]) + (
+        parse_wp_items(SOURCE_MEDIA, [r for r in records if "source_url" in r])
     )
 
 
@@ -99,41 +70,32 @@ def _items(*records):
 # ---------------------------------------------------------------------------
 
 
-def test_parse_news_items_maps_real_record():
-    (item,) = parse_news_items([NEWS_RECALL_ITEM])
-    assert item["source"] == SOURCE_NEWS
-    assert item["item_key"] == "4"
-    assert item["title"] == "NRCS orders for National recall of  PILCHARDS tin fish"
-    assert item["release_date"] == date(2020, 8, 13)
-    assert item["url"] == "https://www.nrcs.org.za/Pages/SingleNews.aspx?newsId=4"
+def test_parse_maps_a_post():
+    (item,) = _items(NEWS_ORDINARY_ITEM)
+    assert item == {
+        "source": SOURCE_POSTS,
+        "item_key": "546",
+        "title": "MEDIA INTERVIEWS UPDATE",
+        "release_date": date(2026, 9, 1),
+        "url": "https://www.nrcs.org.za/media-interviews-update/",
+    }
 
 
-def test_parse_news_items_skips_record_without_id():
-    assert parse_news_items([{"Title": "orphan"}]) == []
-
-
-def test_parse_media_files_maps_real_record_and_quotes_url():
-    (item,) = parse_media_files([MEDIA_RECALL_FILE])
+def test_parse_maps_a_file_to_its_document_and_decodes_the_title():
+    (item,) = _items(MEDIA_ORDINARY_FILE)
     assert item["source"] == SOURCE_MEDIA
-    assert item["item_key"] == "29"
-    assert item["release_date"] == date(2023, 12, 11)
-    # Statement filenames contain spaces — the emailed link must be percent-encoded.
-    assert item["url"] is not None
-    assert item["url"].startswith("https://www.nrcs.org.za/Media%20Release/NRCS%20calls")
-    assert " " not in item["url"]
+    assert item["title"] == "Tender Submission – Network and Wifi"
+    assert item["url"] == MEDIA_ORDINARY_FILE["source_url"]
 
 
-def test_parse_media_files_title_falls_back_to_file_name():
-    file = {**MEDIA_ORDINARY_FILE, "ListItemAllFields": {"Id": 52, "ReleaseDate": None}}
-    (item,) = parse_media_files([file])
-    assert item["title"] == "MEDIA RELEASE - MOU CHINA ASMR VM_updated (1).docx"
-    assert item["release_date"] is None
+def test_parse_skips_record_without_id():
+    assert parse_wp_items(SOURCE_POSTS, [{"title": {"rendered": "orphan"}}]) == []
 
 
 def test_is_recall_related_flags_recall_titles_only():
-    assert is_recall_related(NEWS_RECALL_ITEM["Title"])
-    assert is_recall_related(MEDIA_RECALL_FILE["Title"])
-    assert not is_recall_related(NEWS_ORDINARY_ITEM["Title"])
+    assert is_recall_related(NEWS_RECALL_ITEM["title"]["rendered"])
+    assert is_recall_related(MEDIA_RECALL_FILE["title"]["rendered"])
+    assert not is_recall_related(NEWS_ORDINARY_ITEM["title"]["rendered"])
 
 
 # ---------------------------------------------------------------------------
@@ -148,35 +110,43 @@ def test_plan_updates_first_run_seeds_silently():
 
 
 def test_plan_updates_new_item_past_first_run_notifies():
-    existing = {SOURCE_NEWS: {"1"}, SOURCE_MEDIA: {"29"}}
+    existing = {SOURCE_POSTS: {"546"}, SOURCE_MEDIA: {"2018"}}
     plan = plan_updates(existing, _items(NEWS_RECALL_ITEM, NEWS_ORDINARY_ITEM, MEDIA_RECALL_FILE))
     assert plan.seed == []
-    assert [i["item_key"] for i in plan.notify] == ["4"]
+    assert [i["item_key"] for i in plan.notify] == ["1109"]
 
 
 def test_plan_updates_first_run_is_judged_per_source():
-    # News has history but Media Release has never been seen: the media backlog seeds silently
+    # Posts have history but the media library has never been seen: the media backlog seeds silently
     # while the genuinely new news item still gets emailed — one container's first run must not
     # suppress (or spam) the other.
-    existing = {SOURCE_NEWS: {"1"}}
+    existing = {SOURCE_POSTS: {"546"}}
     plan = plan_updates(existing, _items(NEWS_RECALL_ITEM, NEWS_ORDINARY_ITEM, MEDIA_RECALL_FILE))
-    assert [i["item_key"] for i in plan.seed] == ["29"]
-    assert [i["item_key"] for i in plan.notify] == ["4"]
+    assert [i["item_key"] for i in plan.seed] == ["2018"]
+    assert [i["item_key"] for i in plan.notify] == ["1109"]
 
 
 def test_plan_updates_dedupes_repeated_records_in_one_payload():
-    existing = {SOURCE_NEWS: {"1"}}
+    existing = {SOURCE_POSTS: {"546"}}
     plan = plan_updates(existing, _items(NEWS_RECALL_ITEM) + _items(NEWS_RECALL_ITEM))
     assert len(plan.notify) == 1
 
 
 def test_plan_updates_sorts_notifications_newest_first_none_dates_last():
     existing = {SOURCE_MEDIA: {"0"}}
-    dated_old = parse_media_files([MEDIA_RECALL_FILE])[0]  # 2023-12-11
-    dated_new = parse_media_files([MEDIA_ORDINARY_FILE])[0]  # 2026-06-26
+    dated_old = _items(MEDIA_RECALL_FILE)[0]
+    dated_new = {**dated_old, "item_key": "52", "release_date": date(2026, 12, 1)}
     undated = {**dated_new, "item_key": "53", "release_date": None}
     plan = plan_updates(existing, [dated_old, undated, dated_new])
-    assert [i["item_key"] for i in plan.notify] == ["52", "29", "53"]
+    assert [i["item_key"] for i in plan.notify] == ["52", "2018", "53"]
+
+
+def test_unrelated_files_are_recorded_but_never_emailed():
+    # The library is mostly tender paperwork. Recording it still matters: it is what marks the
+    # source as past its first run, so the first recall PDF is emailed rather than seeded.
+    plan = plan_updates({SOURCE_MEDIA: {"1"}}, _items(MEDIA_ORDINARY_FILE, MEDIA_RECALL_FILE))
+    assert [i["item_key"] for i in plan.seed] == ["2049"]
+    assert [i["item_key"] for i in plan.notify] == ["2018"]
 
 
 # ---------------------------------------------------------------------------
@@ -185,12 +155,15 @@ def test_plan_updates_sorts_notifications_newest_first_none_dates_last():
 
 
 class _FakeResponse:
-    def __init__(self, content: bytes, json_value=None):
+    def __init__(self, content: bytes, json_value=None, *, status_code=200, pages=1):
         self.content = content
+        self.status_code = status_code
+        self.headers = {"X-WP-TotalPages": str(pages)}
         self._json_value = json_value
 
     def raise_for_status(self):
-        return None
+        if self.status_code >= 400:
+            raise curl_exceptions.HTTPError(f"HTTP {self.status_code}", 0, self)
 
     def json(self):
         if self._json_value is None:
@@ -198,24 +171,24 @@ class _FakeResponse:
         return self._json_value
 
 
-def test_get_json_retries_empty_200_then_succeeds(monkeypatch):
+def test_get_page_retries_empty_200_then_succeeds(monkeypatch):
     responses = iter(
         [
             _FakeResponse(b""),  # the intermittent empty-200 quirk
-            _FakeResponse(b'{"value": []}', {"value": []}),
+            _FakeResponse(b"[]", []),
         ]
     )
     sleeps = []
     monkeypatch.setattr(check_nrcs.curl_requests, "get", lambda *a, **k: next(responses))
     monkeypatch.setattr(check_nrcs.time, "sleep", sleeps.append)
 
-    assert check_nrcs._get_json("https://example.invalid", {}) == {"value": []}
+    assert check_nrcs._get_page("https://example.invalid", {}) == ([], 1)
     assert sleeps == [check_nrcs._FETCH_RETRY_SLEEP_SECONDS]
 
 
-def test_get_json_gives_up_on_persistent_runtime_error_page(monkeypatch):
-    # During outages the site serves its ASP.NET "Runtime Error" HTML page — sometimes as a 200 —
-    # which must exhaust retries and raise, not crash on parse or loop forever.
+def test_get_page_gives_up_on_persistent_runtime_error_page(monkeypatch):
+    # During outages the site has served an HTML error page as a 200, which must exhaust retries and
+    # raise, not crash on parse or loop forever.
     calls = []
 
     def _runtime_error_page(*args, **kwargs):
@@ -225,9 +198,62 @@ def test_get_json_gives_up_on_persistent_runtime_error_page(monkeypatch):
     monkeypatch.setattr(check_nrcs.curl_requests, "get", _runtime_error_page)
     monkeypatch.setattr(check_nrcs.time, "sleep", lambda _s: None)
 
-    with pytest.raises(WatchFetchError):
-        check_nrcs._get_json("https://example.invalid", {})
+    with pytest.raises(WatchFetchError) as raised:
+        check_nrcs._get_page("https://example.invalid", {})
+    assert not isinstance(raised.value, WatchBrokenError)  # an outage, so only skipped
     assert len(calls) == check_nrcs._FETCH_ATTEMPTS
+
+
+def test_get_all_follows_every_page(monkeypatch):
+    def _get(_url, params, **_kwargs):
+        return _FakeResponse(b"[...]", [{"id": int(params["page"])}], pages=2)
+
+    monkeypatch.setattr(check_nrcs.curl_requests, "get", _get)
+    assert check_nrcs._get_all("https://example.invalid", "id") == [{"id": 1}, {"id": 2}]
+
+
+def _raise_certificate_error(*_args, **_kwargs):
+    raise curl_exceptions.CertificateVerifyError("unable to get local issuer certificate")
+
+
+def _endpoint_gone(*_args, **_kwargs):
+    return _FakeResponse(b"<!DOCTYPE html>", status_code=404)
+
+
+@pytest.mark.parametrize("get", [_raise_certificate_error, _endpoint_gone])
+def test_a_broken_api_fails_the_job_after_processing_what_was_reachable(monkeypatch, get):
+    # Both happened when the site was rebuilt, and were reported as an outage for weeks.
+    monkeypatch.setattr(check_nrcs.curl_requests, "get", get)
+    monkeypatch.setattr(check_nrcs.time, "sleep", lambda _s: None)
+    reachable = _items(MEDIA_RECALL_FILE)
+    monkeypatch.setattr(
+        check_nrcs,
+        "_FETCHERS",
+        ((SOURCE_POSTS, check_nrcs.fetch_posts), (SOURCE_MEDIA, lambda: reachable)),
+    )
+    processed = []
+    monkeypatch.setattr(
+        check_nrcs, "_process_and_report", lambda items, _s: processed.extend(items)
+    )
+
+    with pytest.raises(SystemExit, match=SOURCE_POSTS):
+        check_nrcs.main()
+    assert processed == reachable
+
+
+def test_an_outage_skips_the_run_without_failing(monkeypatch):
+    def _timeout(*_args, **_kwargs):
+        raise curl_exceptions.Timeout("timed out")
+
+    monkeypatch.setattr(check_nrcs.curl_requests, "get", _timeout)
+    monkeypatch.setattr(check_nrcs.time, "sleep", lambda _s: None)
+    check_nrcs.main()
+
+
+def test_ca_bundle_adds_the_intermediate_to_the_standard_roots():
+    bundle = Path(check_nrcs._ca_bundle()).read_text()
+    assert check_nrcs._INTERMEDIATE_CA.read_text() in bundle
+    assert Path(certifi.where()).read_text() in bundle
 
 
 # ---------------------------------------------------------------------------
@@ -261,7 +287,7 @@ def test_process_first_run_seeds_backlog_without_emailing(session, monkeypatch):
 
     assert sent == []
     assert summary == {"fetched": 2, "seeded": 2, "notified": 0, "held": 0, "email_sent": False}
-    assert _stored_keys(session) == {"4", "29"}
+    assert _stored_keys(session) == {"1109", "2018"}
 
 
 def test_process_emails_and_records_only_new_items(session, monkeypatch):
@@ -275,9 +301,9 @@ def test_process_emails_and_records_only_new_items(session, monkeypatch):
         send_email=sent.append,
     )
 
-    assert [i["item_key"] for i in sent[0]] == ["4"]
+    assert [i["item_key"] for i in sent[0]] == ["1109"]
     assert summary == {"fetched": 3, "seeded": 0, "notified": 1, "held": 0, "email_sent": True}
-    assert _stored_keys(session) == {"1", "4", "29"}
+    assert _stored_keys(session) == {"546", "1109", "2018"}
 
 
 def test_process_holds_new_items_unseen_when_email_unavailable(session, monkeypatch):
@@ -290,14 +316,14 @@ def test_process_holds_new_items_unseen_when_email_unavailable(session, monkeypa
     summary = process(session, _items(NEWS_ORDINARY_ITEM, NEWS_RECALL_ITEM), send_email=sent.append)
     assert sent == []
     assert summary == {"fetched": 2, "seeded": 0, "notified": 0, "held": 1, "email_sent": False}
-    assert _stored_keys(session) == {"1"}
+    assert _stored_keys(session) == {"546"}
 
     # Email restored → the held item surfaces on the next run.
     monkeypatch.setattr(settings, "operator_email", "ops@example.com")
     summary = process(session, _items(NEWS_ORDINARY_ITEM, NEWS_RECALL_ITEM), send_email=sent.append)
-    assert [i["item_key"] for i in sent[0]] == ["4"]
+    assert [i["item_key"] for i in sent[0]] == ["1109"]
     assert summary["notified"] == 1
-    assert _stored_keys(session) == {"1", "4"}
+    assert _stored_keys(session) == {"546", "1109"}
 
 
 def test_process_send_failure_records_nothing_new(session, monkeypatch):
@@ -310,7 +336,7 @@ def test_process_send_failure_records_nothing_new(session, monkeypatch):
     with pytest.raises(ResendError):
         process(session, _items(NEWS_ORDINARY_ITEM, NEWS_RECALL_ITEM), send_email=_boom)
     # The failed notification stays unseen — it must resurface next run, never drop silently.
-    assert _stored_keys(session) == {"1"}
+    assert _stored_keys(session) == {"546"}
 
 
 # ---------------------------------------------------------------------------
@@ -360,7 +386,7 @@ def test_send_with_retry_transient_5xx_retries_then_succeeds(monkeypatch):
 
 def test_watch_html_escapes_titles_and_caps_listed_items():
     hostile = {
-        "source": SOURCE_NEWS,
+        "source": SOURCE_POSTS,
         "item_key": "999",
         "title": '<script>alert("x")</script>',
         "release_date": None,

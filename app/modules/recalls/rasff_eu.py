@@ -4,7 +4,7 @@ Two endpoints, by design:
 
 * The **official, keyless, documented** DG SANTE data-lake API is the canonical ingest
   (`irasff-general-info-view`). Everything a recall *is* — subject, dates, countries, hazard,
-  classification — comes from here. It is versioned (v1.1) and filterable by date window and
+  classification — comes from here. It is versioned (v1.2) and filterable by date window and
   network, so it drives both the daily job and the one-off history seed.
 * The **RASFF Window SPA backend** (undocumented) is a *best-effort enrichment only*. It is the
   only place the per-notification `measures` live — the national food-authority URL and the
@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from app.modules.recalls.classifier import classify
 from app.modules.recalls.entities import extract_entities
@@ -31,11 +31,13 @@ from app.modules.recalls.schemas import RecallCountry, RecallSource
 from app.modules.recalls.severity import score_severity
 
 # The official, keyless data-lake API. `NETWORK_DESC=RASFF` restricts to food/feed alerts — the
-# v1.1 endpoint also serves the other iRASFF networks (AAC, Food Fraud, Plant Health, Animal
+# endpoint also serves the other iRASFF networks (AAC, Food Fraud, Plant Health, Animal
 # Welfare, Pet Animals), which are not food recalls and must be filtered out. Paginates via an
 # absolute `nextLink`, 100 rows/page.
 API_ENDPOINT = "https://api.datalake.sante.service.ec.europa.eu/rasff/irasff-general-info-view"
-API_VERSION = "v1.1"
+# The EU retires old versions outright: v1.1 began returning a bare 500 on 2026-10-29, once v1.2 was
+# live. If this feed 500s on every query, try the next version — and diff its field names.
+API_VERSION = "v1.2"
 
 # The RASFF Window SPA backend — enrichment source AND the deterministic public page for any
 # notification (our source_url fallback when a record has no national-authority link). The host is
@@ -186,7 +188,13 @@ class RasffRecord(BaseModel):
     classification: str | None = Field(default=None, alias="NOTIFICATION_CLASSIFICAT_DESC")
     basis: str | None = Field(default=None, alias="NOTIFICATION_BASIS_DESC")
     risk_decision: str | None = Field(default=None, alias="RISK_DECISION_DESC")
-    hazards: str | None = Field(default=None, alias="HAZARD_CATEGORY_NAME")
+    # v1.2 renamed this field. Accept both, and always store it in `raw` under the original key: the
+    # existing corpus uses it, and scripts/_common.py re-derives categories from it.
+    hazards: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("FINDING_NAME_CATEGORY", "HAZARD_CATEGORY_NAME"),
+        serialization_alias="HAZARD_CATEGORY_NAME",
+    )
     origin_countries: str | None = Field(default=None, alias="ORIGIN_COUNTRY_DESC")
     distribution_countries: str | None = Field(default=None, alias="DISTRIBUTION_COUNTRY_DESC")
     distribution_status: str | None = Field(default=None, alias="DISTRIBUTION_STATUS_DESC")
@@ -240,7 +248,7 @@ def cause_text(reason_text: str, hazards: str | None) -> str:
     """The text category and entities derive from: the subject plus the structured hazard names.
 
     Subjects are sometimes written in the notifier's language or with typos ("Salmonelle detected
-    in ...", "Sslmonella spp") or name no hazard at all, while HAZARD_CATEGORY_NAME stays canonical.
+    in ...", "Sslmonella spp") or name no hazard at all, while the hazard field stays canonical.
     `hazards` is the raw feed value, so the re-derivation scripts can pass it straight from the
     stored `raw` JSON and get exactly what ingest computed.
     """
