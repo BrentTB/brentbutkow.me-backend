@@ -230,6 +230,7 @@ sqlalchemy==2.1.10
     # via
     #   brentbutkow-me-backend (pyproject.toml)
     #   alembic
+starlette==1.11.2
     # via fastapi
 statsmodels==0.15.0
     # via brentbutkow-me-backend (pyproject.toml)
