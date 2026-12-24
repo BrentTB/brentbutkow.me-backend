@@ -135,8 +135,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e "." -c constraints.txt
+          python -m pip install --upgrade pip -c constraints.txt
+          pip install -e "." -c constraints.txt --build-constraint constraints.txt
 
       - name: Check NRCS for new statements
         run: python -m scripts.check_nrcs
@@ -167,11 +167,11 @@ jobs:
           INGEST_BEARER_TOKEN: op://Developer/API-Backend/INGEST_BEARER_TOKEN
 
       - name: Install dependencies
-        # Base deps only (no dev/ml); constraints pin the ML stack to the versions the committed
-        # model pickle was built with, matching run-script.yml.
+        # Base deps only (no dev/ml). constraints.txt locks every package to the versions CI tested,
+        # including the ML stack the committed model pickle was built with.
         run: |
-          python -m pip install --upgrade pip
-          pip install -e "." -c constraints.txt
+          python -m pip install --upgrade pip -c constraints.txt
+          pip install -e "." -c constraints.txt --build-constraint constraints.txt
 
       - name: Rebuild analytics over the live DB
         run: python -m scripts.build_analytics
@@ -222,8 +222,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e "." -c constraints.txt
+          python -m pip install --upgrade pip -c constraints.txt
+          pip install -e "." -c constraints.txt --build-constraint constraints.txt
 
       - name: Check every source has ingested recently
         run: python -m scripts.check_ingest_health

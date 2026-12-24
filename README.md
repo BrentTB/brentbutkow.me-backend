@@ -147,9 +147,10 @@ This project runs in its **own `.venv`**, separate from any global/other Python 
 install and run through that venv — never your system `pip`/`python`.
 
 ```bash
-python3 -m venv .venv
+python3.11 -m venv .venv
 source .venv/bin/activate          # or prefix commands with .venv/bin/
-pip install -e ".[dev]"
+pip install --upgrade pip -c constraints.txt
+pip install -e ".[dev]" -c constraints.txt --build-constraint constraints.txt
 
 op inject -i .env.tpl -o .env --force   # generate .env from 1Password (see "Secrets" below)
 
@@ -201,6 +202,23 @@ separate `Daily recall ingest` workflow.
 > **USDA FSIS ingest:** FSIS sits behind Akamai, which 403s plain Python HTTP clients by TLS
 > fingerprint. The ingest uses `curl_cffi` (browser-impersonating TLS), so it works from any host —
 > the deploy and the daily job included. No proxy needed.
+
+### Dependency versions
+
+`constraints.txt` locks every package, including `pip` and the build backend. CI, the daily jobs, the
+Docker image and local installs all use it, so they get the same versions and nothing changes until
+that file does. It is generated from `pyproject.toml` and `constraints.in` (the pins that must be
+bumped by hand, with the reasons), so don't edit it directly.
+
+To update everything on purpose:
+
+```bash
+.venv/bin/uv pip compile pyproject.toml constraints.in --all-extras --universal --python-version 3.11 -o constraints.txt --upgrade
+```
+
+Then rerun the two `pip install` lines above, run the four checks, and commit the result. After adding
+or removing a dependency, run the same command without `--upgrade`: it leaves the other versions
+alone. A test fails if a dependency isn't in `constraints.txt`.
 
 ### Docker (app + Postgres)
 

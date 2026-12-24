@@ -5,7 +5,7 @@ This script decomposes the same overall monthly series with STL (seasonal-trend 
 is seasonality-aware but too heavy for the request path — and reports how the two agree, writing a
 methodology card next to the classifier's model_card.md. Run with the `ml` extra installed:
 
-    pip install -e '.[ml]'
+    pip install -e '.[ml]' -c constraints.txt
     python -m scripts.anomaly_methodology
 """
 

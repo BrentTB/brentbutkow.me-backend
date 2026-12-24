@@ -7,7 +7,7 @@ a held-out tail
 against a naive same-month-last-year baseline, and writes a methodology card next to the
 classifier's model card. Run with the `ml` extra installed:
 
-    pip install -e '.[ml]'
+    pip install -e '.[ml]' -c constraints.txt
     python -m scripts.forecast_methodology
 """
 

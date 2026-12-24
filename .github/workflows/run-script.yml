@@ -86,12 +86,12 @@ jobs:
           OPERATOR_EMAIL: op://Developer/Resend/OPERATOR_EMAIL
 
       - name: Install dependencies
-        # Base deps only (no dev/ml); constraints pin the ML stack to the versions the committed
+        # Base deps only (no dev/ml). constraints.txt locks every package, including the ML stack
         # class_predictor.joblib was built with, so build_predictions can load it. Ingest does
         # not load a model at all — classify() is pure-Python (see classifier.py).
         run: |
-          python -m pip install --upgrade pip
-          pip install -e "." -c constraints.txt
+          python -m pip install --upgrade pip -c constraints.txt
+          pip install -e "." -c constraints.txt --build-constraint constraints.txt
 
       - name: Run scripts.${{ inputs.script }}
         env:

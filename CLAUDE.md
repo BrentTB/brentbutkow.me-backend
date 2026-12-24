@@ -11,6 +11,9 @@ notes live in README.md. This file is the rules past bugs taught — each cites 
 - Tests: `.venv/bin/pytest -q` (DB-free by default; Postgres integration only with `TEST_DATABASE_URL`)
 - Migrations: `.venv/bin/alembic revision --autogenerate -m "..."` / `.venv/bin/alembic upgrade head`
 
+- Dependencies: constraints.txt locks every package and is generated, so never edit it by hand. After
+  changing pyproject.toml or constraints.in, regenerate it (README.md, "Dependency versions").
+
 Work is done only when all four pass — CI runs exactly these. mypy is the one most often skipped;
 run it even for "trivial" changes (missed twice, surfacing only at commit time).
 
@@ -53,7 +56,7 @@ the "source changed" signal build_stats/build_analytics read for staleness, so a
 bumps it makes every rebuild re-run forever. novelty rides in build_analytics' topic_id UPDATE;
 predicted_class in build_predictions'. class_predictor.joblib loads ONLY in build_predictions —
 never import class_predictor, or anything else that drags in sklearn/scipy, from the request path
-(constraints.txt pins the sklearn stack the pickle was built with; re-pin + retrain together).
+(constraints.in pins the sklearn stack the pickle was built with; re-pin + retrain together).
 classifier.joblib is no longer loaded anywhere: category comes from `categorize.label_category`,
 pure Python — see the memory budget below.
 

@@ -67,8 +67,8 @@ jobs:
       - name: Install dependencies
         # Base deps only — the dispatcher path loads no model (see CLAUDE.md's memory budget).
         run: |
-          python -m pip install --upgrade pip
-          pip install -e "." -c constraints.txt
+          python -m pip install --upgrade pip -c constraints.txt
+          pip install -e "." -c constraints.txt --build-constraint constraints.txt
 
       - name: Run scripts.release_suppressed
         env:
