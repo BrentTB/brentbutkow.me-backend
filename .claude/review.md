@@ -174,5 +174,3 @@ Changes in one place that should have rippled elsewhere — confirm each with a 
   verbatim. A new endpoint or changed behavior without a test is a must-fix.
 - **Conventions**: snake_case Python, camelCase JSON at the API edge via Pydantic aliases;
   feature-per-folder under `app/modules/`; ruff-clean (no bare `except`, specific exceptions, f-strings).
-- **Comments**: lean, present-tense, explain _why_ not _what_. No "previously…/no longer…" narration,
-  no restating the code.
